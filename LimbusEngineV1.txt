@@ -1,0 +1,2010 @@
+--[[
+    SPECTRES BLADE v9.0 - Forsaken Killer AI
+    Strictly Modular Architecture
+    Each system is independent and communicates only through SharedState
+]]
+
+-- ================================================
+-- SERVICES
+-- ================================================
+local Players            = game:GetService("Players")
+local RunService         = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
+local CoreGui            = game:GetService("CoreGui")
+local TweenService       = game:GetService("TweenService")
+local UserInputService   = game:GetService("UserInputService")
+local Workspace          = game:GetService("Workspace")
+local VIM                = game:GetService("VirtualInputManager")
+local LocalPlayer        = Players.LocalPlayer
+
+-- ================================================
+-- CLEANUP
+-- ================================================
+for _, n in ipairs({"SpectresBlade","SB_Reappear"}) do
+    local o = CoreGui:FindFirstChild(n)
+    if o then o:Destroy() end
+end
+
+local IsMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+
+-- ================================================
+-- SAFE WRAPPERS
+-- ================================================
+local function SafeCall(fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then warn("[SB9] " .. tostring(err)) end
+end
+local function SafeGet(fn)
+    local ok, v = pcall(fn)
+    return ok and v or nil
+end
+local function Dist(a, b)
+    return SafeGet(function() return (a - b).Magnitude end) or 9999
+end
+local function Jitter(mn, mx)
+    return math.random() * ((mx or 0.07) - (mn or 0.02)) + (mn or 0.02)
+end
+
+-- ================================================
+-- SHARED STATE
+-- The ONLY communication channel between systems.
+-- No system modifies another system's internals.
+-- ================================================
+local State = {
+    -- Master toggle (only UI writes this)
+    enabled          = false,
+    forceKiller      = false,
+
+    -- Role
+    isKiller         = false,
+    isSurvivor       = false,
+    roundActive      = false,
+    killerName       = "Slasher",
+
+    -- Target (Target System owns these)
+    mainTarget       = nil,
+    targetPos        = nil,      -- last known position of target
+    targetHP         = 100,
+    targetMoving     = false,
+    targetDist       = 9999,
+
+    -- Pathfinding output (Pathfinding System writes, Movement reads)
+    waypoints        = nil,
+    waypointIndex    = 1,
+    pathDest         = nil,      -- destination the path was computed for
+    pathBlocked      = false,
+    pathRequestedAt  = 0,
+
+    -- Movement state (Movement System owns these)
+    isMoving         = false,
+    currentSpeed     = 16,
+    exhausted        = false,
+    stamina          = 110,
+
+    -- Combat state (Combat System owns these)
+    inAttackRange    = false,
+    lastM1           = 0,
+
+    -- Ability state (Ability System owns these)
+    abilityCooldowns = {},
+    trapPhase        = "IDLE",  -- IDLE | PLACING | DONE
+    trapsPlaced      = 0,
+    trapPositions    = {},      -- positions where traps were placed
+
+    -- Reactive Defense state
+    dodging          = false,
+    dodgeDir         = nil,
+    lastDodge        = 0,
+    threatPos        = nil,
+
+    -- Punish state
+    punishWindow     = false,
+    punishTimer      = 0,
+
+    -- Brain decisions (Brain System writes)
+    brainMode        = "IDLE",  -- IDLE | PATROL | TRAP_PHASE | CHASE | LOOP
+    shouldRepath     = false,
+    loopDetected     = false,
+    loopCenter       = nil,
+    stuckTimer       = 0,
+    lastBrainTick    = 0,
+
+    -- Scan / detection
+    scanDone         = false,
+    scanField        = nil,
+    scanLoc          = nil,
+    scanVal          = nil,
+
+    -- Path visualizer parts
+    pathParts        = {},
+}
+
+-- ================================================
+-- WIKI-ACCURATE KILLER SPEEDS
+-- ================================================
+local KillerSpeeds = {
+    Slasher     = { walk = 9,    sprint = 28    },
+    C00lkidd    = { walk = 7.5,  sprint = 28    },
+    JohnDoe     = { walk = 10,   sprint = 27.25 },
+    ["1x1x1x1"] = { walk = 8,    sprint = 26.75 },
+    Noli        = { walk = 7,    sprint = 26    },
+    Guest666    = { walk = 9,    sprint = 28.5  },
+    Nosferatu   = { walk = 7.25, sprint = 27.5  },
+}
+
+-- ================================================
+-- CONFIG
+-- ================================================
+local CONFIG = {
+    STAMINA_STOP         = 22,
+    STAMINA_RESUME       = 82,
+    STAMINA_MAX          = 110,
+    STAMINA_DRAIN        = 9.5,
+    STAMINA_REGEN        = 21,
+
+    ATTACK_RANGE         = 7.2,
+    DODGE_RANGE          = 15,
+    DODGE_RETREAT        = 14,
+    DODGE_CD             = 2.0,
+
+    BRAIN_INTERVAL       = 0.8,
+    PATH_COOLDOWN        = 0.6,
+    PATH_TARGET_MOVED    = 6,
+    PATH_STUCK_TIME      = 2.2,
+    WAYPOINT_REACH       = 2.6,
+    TASK_RANGE           = 45,
+    SWITCH_DELAY         = 4.0,
+
+    LOOP_CLUSTER         = 10,
+    LOOP_HITS            = 7,
+    LOOP_RESET_TIME      = 7,
+
+    M1_CD                = 0.44,
+    PUNISH_WINDOW        = 1.8,
+
+    -- JohnDoe trap config
+    TRAP_COUNT_TARGET    = 3,    -- how many traps to place before chasing
+    TRAP_PREDICT_TIME    = 1.8,  -- seconds ahead to predict survivor
+    TRAP_MIN_SPACING     = 8,    -- minimum distance between traps
+
+    MAP_MIN  = Vector3.new(-2000,-500,-2000),
+    MAP_MAX  = Vector3.new( 2000, 1000, 2000),
+    LOBBY_MIN = Vector3.new(-400,-50,-400),
+    LOBBY_MAX = Vector3.new( 400, 200, 400),
+}
+
+-- ================================================
+-- HELPER FUNCTIONS (pure utilities, no state)
+-- ================================================
+local function GetChar()   return SafeGet(function() return LocalPlayer.Character end) end
+local function GetMyHRP()
+    local c = GetChar()
+    return c and SafeGet(function() return c:FindFirstChild("HumanoidRootPart") end)
+end
+local function GetMyHum()
+    local c = GetChar()
+    return c and SafeGet(function() return c:FindFirstChildOfClass("Humanoid") end)
+end
+local function GetHRP(p)
+    return SafeGet(function()
+        return p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+    end)
+end
+local function GetHum(p)
+    return SafeGet(function()
+        return p and p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+    end)
+end
+local function GetHP(p)
+    local h = GetHum(p)
+    return h and (SafeGet(function() return h.Health end) or 0) or 0
+end
+local function GetMaxHP(p)
+    local h = GetHum(p)
+    return h and (SafeGet(function() return h.MaxHealth end) or 100) or 100
+end
+local function IsValid(p)
+    if not p then return false end
+    return SafeGet(function()
+        return p.Parent ~= nil and p.Character ~= nil
+           and GetHP(p) > 0 and GetHRP(p) ~= nil
+    end) or false
+end
+local function InLobby(pos)
+    local mn,mx = CONFIG.LOBBY_MIN, CONFIG.LOBBY_MAX
+    return pos.X>mn.X and pos.X<mx.X and pos.Y>mn.Y and pos.Y<mx.Y and pos.Z>mn.Z and pos.Z<mx.Z
+end
+local function InMap(pos)
+    local mn,mx = CONFIG.MAP_MIN, CONFIG.MAP_MAX
+    return pos.X>mn.X and pos.X<mx.X and pos.Y>mn.Y and pos.Y<mx.Y and pos.Z>mn.Z and pos.Z<mx.Z
+end
+local function LineOfSight(from, to)
+    local rp = RaycastParams.new()
+    rp.FilterDescendantsInstances = {GetChar()}
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    local dir = to - from
+    local result = SafeGet(function()
+        return Workspace:Raycast(from, dir.Unit * math.min(dir.Magnitude, 60), rp)
+    end)
+    return result == nil
+end
+local function GetSurvivors()
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p == LocalPlayer then continue end
+        if not IsValid(p) then continue end
+        local hrp = GetHRP(p)
+        if not hrp then continue end
+        local pos = hrp.Position
+        if not InMap(pos) or InLobby(pos) then continue end
+        table.insert(list, p)
+    end
+    return list
+end
+local function GetSpeed()
+    local spd = KillerSpeeds[State.killerName] or {walk=9, sprint=28}
+    return spd
+end
+
+-- ================================================
+-- KILLER PROFILES
+-- Defines ability logic per killer
+-- Abilities are context-aware, not spammed
+-- ================================================
+local KillerProfiles = {
+
+    Slasher = {
+        abilities = {
+            {name="GashingWound", key=Enum.KeyCode.Q, cd=10},
+            {name="Behead",       key=Enum.KeyCode.E, cd=14},
+            {name="RagingPace",   key=Enum.KeyCode.R, cd=25},
+        },
+        m1range  = 7.5,
+        punish   = "GashingWound",
+        taskHit  = "GashingWound",
+        loopResp = "CUT",
+        -- Decide which ability to use given context
+        -- Returns ability name or nil (never forces movement)
+        decideAbility = function(dist, hp, stam, punishWindow)
+            -- RagingPace: open chases and stamina recovery
+            if stam < 38 and State.abilityCooldowns["RagingPace"] == nil
+            or (stam < 38 and (tick() - (State.abilityCooldowns["RagingPace"] or 0)) >= 25) then
+                return "RagingPace"
+            end
+            if dist > 28 and stam < 65
+            and (tick() - (State.abilityCooldowns["RagingPace"] or 0)) >= 25 then
+                return "RagingPace"
+            end
+            -- Behead: punish window or low HP target
+            if punishWindow and dist < 9 then return "Behead" end
+            if dist < 9 and hp < 55 then return "Behead" end
+            -- GashingWound: primary damage in range
+            if dist < 8.5 then return "GashingWound" end
+            return nil
+        end,
+    },
+
+    C00lkidd = {
+        abilities = {
+            {name="CorruptNature",     key=Enum.KeyCode.Q, cd=8},
+            {name="WalkspeedOverride", key=Enum.KeyCode.E, cd=15},
+            {name="PizzaDelivery",     key=Enum.KeyCode.R, cd=20},
+        },
+        m1range  = 6.2,
+        punish   = "WalkspeedOverride",
+        taskHit  = "PizzaDelivery",
+        loopResp = "ZONE",
+        decideAbility = function(dist, hp, stam, punishWindow)
+            -- CorruptNature for aura reveal at range
+            if dist > 16 and (tick()-(State.abilityCooldowns["CorruptNature"] or 0)) >= 8 then
+                return "CorruptNature"
+            end
+            -- WalkspeedOverride when stamina is low
+            if stam < 40 and (tick()-(State.abilityCooldowns["WalkspeedOverride"] or 0)) >= 15 then
+                return "WalkspeedOverride"
+            end
+            -- PizzaDelivery to zone escape routes
+            if dist < 30 and dist > 7 and (tick()-(State.abilityCooldowns["PizzaDelivery"] or 0)) >= 20 then
+                return "PizzaDelivery"
+            end
+            return nil
+        end,
+    },
+
+    JohnDoe = {
+        abilities = {
+            {name="DigitalFootprint", key=Enum.KeyCode.Q, cd=10},
+            {name="CorruptEnergy",    key=Enum.KeyCode.E, cd=18},
+            {name="Error404",         key=Enum.KeyCode.R, cd=28},
+        },
+        m1range  = 7,
+        punish   = "CorruptEnergy",
+        taskHit  = "CorruptEnergy",
+        loopResp = "TRAP",
+        -- DigitalFootprint is ONLY managed by TrapSystem
+        -- This decide only handles CorruptEnergy and Error404
+        decideAbility = function(dist, hp, stam, punishWindow)
+            -- CorruptEnergy for direct damage and slow
+            if dist < 20 and (tick()-(State.abilityCooldowns["CorruptEnergy"] or 0)) >= 18 then
+                return "CorruptEnergy"
+            end
+            -- Error404 at range
+            if dist > 20 and (tick()-(State.abilityCooldowns["Error404"] or 0)) >= 28 then
+                return "Error404"
+            end
+            return nil
+        end,
+    },
+
+    ["1x1x1x1"] = {
+        abilities = {
+            {name="MassInfection", key=Enum.KeyCode.Q, cd=12},
+            {name="Entanglement",  key=Enum.KeyCode.E, cd=16},
+            {name="UnstableEye",   key=Enum.KeyCode.R, cd=22},
+            {name="Corruption",    key=Enum.KeyCode.F, cd=30},
+        },
+        m1range  = 7,
+        punish   = "Entanglement",
+        taskHit  = "MassInfection",
+        loopResp = "PROJECTILE",
+        decideAbility = function(dist, hp, stam, punishWindow)
+            if dist > 25 and (tick()-(State.abilityCooldowns["UnstableEye"] or 0)) >= 22 then
+                return "UnstableEye"
+            end
+            if dist > 13 and (tick()-(State.abilityCooldowns["MassInfection"] or 0)) >= 12 then
+                return "MassInfection"
+            end
+            if dist < 17 and (tick()-(State.abilityCooldowns["Entanglement"] or 0)) >= 16 then
+                return "Entanglement"
+            end
+            if dist < 22 and (tick()-(State.abilityCooldowns["Corruption"] or 0)) >= 30 then
+                return "Corruption"
+            end
+            return nil
+        end,
+    },
+
+    Noli = {
+        abilities = {
+            {name="Stab",      key=Enum.KeyCode.Q, cd=8},
+            {name="VoidRush",  key=Enum.KeyCode.E, cd=20},
+            {name="Observant", key=Enum.KeyCode.R, cd=18},
+        },
+        m1range  = 6.5,
+        punish   = "Stab",
+        taskHit  = "VoidRush",
+        loopResp = "VOID",
+        decideAbility = function(dist, hp, stam, punishWindow)
+            if dist > 18 and (tick()-(State.abilityCooldowns["VoidRush"] or 0)) >= 20 then
+                return "VoidRush"
+            end
+            if dist > 36 and (tick()-(State.abilityCooldowns["Observant"] or 0)) >= 18 then
+                return "Observant"
+            end
+            if dist < 8 and (tick()-(State.abilityCooldowns["Stab"] or 0)) >= 8 then
+                return "Stab"
+            end
+            return nil
+        end,
+    },
+
+    Guest666 = {
+        abilities = {
+            {name="Hemorrhage",     key=Enum.KeyCode.Q, cd=8},
+            {name="DemonicPursuit", key=Enum.KeyCode.E, cd=12},
+            {name="InfernalCry",    key=Enum.KeyCode.R, cd=35},
+        },
+        m1range  = 7,
+        punish   = "Hemorrhage",
+        taskHit  = "Hemorrhage",
+        loopResp = "BLEED",
+        decideAbility = function(dist, hp, stam, punishWindow)
+            if dist < 14 and (tick()-(State.abilityCooldowns["Hemorrhage"] or 0)) >= 8 then
+                return "Hemorrhage"
+            end
+            if (stam < 46 or dist > 20) and (tick()-(State.abilityCooldowns["DemonicPursuit"] or 0)) >= 12 then
+                return "DemonicPursuit"
+            end
+            if dist < 42 and (tick()-(State.abilityCooldowns["InfernalCry"] or 0)) >= 35 then
+                return "InfernalCry"
+            end
+            return nil
+        end,
+    },
+
+    Nosferatu = {
+        abilities = {
+            {name="Bloodhook",    key=Enum.KeyCode.Q, cd=10},
+            {name="Ascension",    key=Enum.KeyCode.E, cd=18},
+            {name="Dive",         key=Enum.KeyCode.R, cd=14},
+            {name="TerrorShriek", key=Enum.KeyCode.F, cd=22},
+        },
+        m1range  = 7.5,
+        punish   = "TerrorShriek",
+        taskHit  = "TerrorShriek",
+        loopResp = "DIVE",
+        decideAbility = function(dist, hp, stam, punishWindow)
+            if dist > 13 and dist < 28 and (tick()-(State.abilityCooldowns["Bloodhook"] or 0)) >= 10 then
+                return "Bloodhook"
+            end
+            if dist > 16 and (tick()-(State.abilityCooldowns["Dive"] or 0)) >= 14 then
+                -- Only dive when path is clear
+                local myHRP = GetMyHRP()
+                local tHRP  = State.mainTarget and GetHRP(State.mainTarget)
+                if myHRP and tHRP then
+                    if LineOfSight(myHRP.Position, tHRP.Position) then
+                        return "Dive"
+                    end
+                end
+            end
+            if stam < 36 and (tick()-(State.abilityCooldowns["Ascension"] or 0)) >= 18 then
+                return "Ascension"
+            end
+            if dist < 17 and (tick()-(State.abilityCooldowns["TerrorShriek"] or 0)) >= 22 then
+                return "TerrorShriek"
+            end
+            return nil
+        end,
+    },
+}
+
+-- ================================================
+-- PATH VISUALIZER (utility, no state ownership)
+-- ================================================
+local function ClearPathViz()
+    for _, p in ipairs(State.pathParts) do
+        if p and p.Parent then SafeCall(function() p:Destroy() end) end
+    end
+    State.pathParts = {}
+end
+
+local function DrawPathViz(wps)
+    ClearPathViz()
+    if not wps then return end
+    local prev = nil
+    for _, wp in ipairs(wps) do
+        SafeCall(function()
+            local dot = Instance.new("Part")
+            dot.Size=Vector3.new(0.22,0.22,0.22)
+            dot.CFrame=CFrame.new(wp.Position)
+            dot.Anchored=true dot.CanCollide=false
+            dot.CanQuery=false dot.CanTouch=false dot.CastShadow=false
+            dot.Material=Enum.Material.Neon
+            dot.Color=Color3.fromRGB(180,0,255)
+            dot.Parent=Workspace
+            table.insert(State.pathParts, dot)
+            if prev then
+                local d = Dist(wp.Position, prev)
+                if d > 0.4 then
+                    local ln = Instance.new("Part")
+                    ln.Size=Vector3.new(0.06,0.06,d)
+                    ln.CFrame=CFrame.new((wp.Position+prev)/2, wp.Position)
+                    ln.Anchored=true ln.CanCollide=false
+                    ln.CanQuery=false ln.CanTouch=false ln.CastShadow=false
+                    ln.Material=Enum.Material.Neon
+                    ln.Color=Color3.fromRGB(90,0,190)
+                    ln.Parent=Workspace
+                    table.insert(State.pathParts, ln)
+                end
+            end
+            prev = wp.Position
+        end)
+    end
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 1: ROLE DETECTION SYSTEM
+-- Detects whether local player is killer or survivor
+-- Writes to: State.isKiller, State.isSurvivor,
+--            State.roundActive, State.killerName
+-- ================================================
+-- ================================================
+local RoleSystem = {}
+
+function RoleSystem:Scan()
+    local char = GetChar()
+    local pgui = LocalPlayer:FindFirstChild("PlayerGui")
+    if not char then return end
+    local kw = {
+        "killer","slasher","jason","c00lkidd","johndoe","1x1x1x1",
+        "noli","guest666","nosferatu"
+    }
+    local function tryObj(obj, loc)
+        local ok,v = pcall(function() return obj.Value end)
+        if not ok or v==nil then return false end
+        local n  = obj.Name:lower()
+        local vs = tostring(v):lower()
+        local isRole = n:find("role") or n:find("iskiller")
+            or n:find("team") or n:find("playerrole")
+        if isRole then
+            for _, k in ipairs(kw) do
+                if vs:find(k,1,true) then
+                    State.scanField=obj.Name State.scanLoc=loc
+                    State.scanVal=tostring(v) State.scanDone=true
+                    print("[SB9] Found: ["..loc.."] "..obj.Name.."="..tostring(v))
+                    return true
+                end
+            end
+            if vs=="true" and n:find("iskiller") then
+                State.scanField=obj.Name State.scanLoc=loc
+                State.scanVal="true" State.scanDone=true
+                print("[SB9] Found bool: "..obj.Name)
+                return true
+            end
+        end
+        return false
+    end
+    print("[SB9] === ROLE SCAN ===")
+    for _, obj in ipairs(LocalPlayer:GetChildren()) do
+        if tryObj(obj,"Player") then return end
+    end
+    for _, obj in ipairs(char:GetChildren()) do
+        if tryObj(obj,"Character") then return end
+    end
+    if pgui then
+        for _, obj in ipairs(pgui:GetChildren()) do
+            if obj.Name:lower():find("killer") then
+                State.scanField=obj.Name State.scanLoc="GUI"
+                State.scanVal="gui_exists" State.scanDone=true
+                print("[SB9] GUI: "..obj.Name) return
+            end
+        end
+    end
+    -- Print everything for manual review
+    print("[SB9] Not found. All values:")
+    for _, obj in ipairs(LocalPlayer:GetChildren()) do
+        local ok,v=pcall(function() return obj.Value end)
+        if ok and v~=nil then print("  [P] "..obj.Name.."="..tostring(v)) end
+    end
+    for _, obj in ipairs((GetChar() or {Children={}}) and GetChar():GetChildren() or {}) do
+        local ok,v=pcall(function() return obj.Value end)
+        if ok and v~=nil then print("  [C] "..obj.Name.."="..tostring(v)) end
+    end
+    if pgui then
+        for _, obj in ipairs(pgui:GetChildren()) do print("  [G] "..obj.Name) end
+    end
+    print("[SB9] Use Force Killer if not found.")
+end
+
+function RoleSystem:Update()
+    if State.forceKiller then
+        State.isKiller   = true
+        State.isSurvivor = false
+    else
+        -- Use scan result
+        local foundKiller = false
+        if State.scanDone and State.scanField then
+            local char = GetChar()
+            local obj
+            if State.scanLoc=="Player"    then obj=LocalPlayer:FindFirstChild(State.scanField) end
+            if State.scanLoc=="Character" and char then obj=char:FindFirstChild(State.scanField) end
+            if State.scanLoc=="GUI" then
+                local pg=LocalPlayer:FindFirstChild("PlayerGui")
+                if pg then obj=pg:FindFirstChild(State.scanField,true) end
+            end
+            if obj then
+                if State.scanVal=="gui_exists" then foundKiller=true
+                else
+                    local ok,v=pcall(function() return obj.Value end)
+                    if ok and tostring(v):lower()==State.scanVal:lower() then foundKiller=true end
+                end
+            end
+        end
+        -- Fallback: character tools
+        if not foundKiller then
+            local char = GetChar()
+            if char then
+                local kw={"slasher","jason","c00lkidd","johndoe","1x1x1x1","noli","guest666","nosferatu"}
+                for _, obj in ipairs(char:GetChildren()) do
+                    if obj:IsA("Tool") or obj:IsA("LocalScript") or obj:IsA("Script") then
+                        local n=obj.Name:lower()
+                        for _, k in ipairs(kw) do
+                            if n:find(k,1,true) then foundKiller=true break end
+                        end
+                    end
+                end
+            end
+        end
+        -- Fallback: PlayerGui
+        if not foundKiller then
+            local pg=LocalPlayer:FindFirstChild("PlayerGui")
+            if pg then
+                for _, obj in ipairs(pg:GetChildren()) do
+                    if obj.Name:lower():find("killer") then foundKiller=true break end
+                end
+            end
+        end
+        -- Survivor check
+        local foundSurvivor = false
+        local pg=LocalPlayer:FindFirstChild("PlayerGui")
+        if pg then
+            for _, obj in ipairs(pg:GetChildren()) do
+                if obj.Name:lower():find("survivor") then foundSurvivor=true break end
+            end
+        end
+        State.isKiller   = foundKiller
+        State.isSurvivor = foundSurvivor and not foundKiller
+    end
+
+    -- Detect killer name
+    local char = GetChar()
+    if char then
+        local function chk(s)
+            local n=s:lower()
+            if n:find("slasher") or n:find("jason") then return "Slasher" end
+            if n:find("c00lkidd") or n:find("coolkidd") then return "C00lkidd" end
+            if n:find("johndoe") or n:find("john_doe") then return "JohnDoe" end
+            if n:find("1x1x1x1") then return "1x1x1x1" end
+            if n:find("noli") then return "Noli" end
+            if n:find("guest666") or n:find("guest_666") then return "Guest666" end
+            if n:find("nosferatu") then return "Nosferatu" end
+            return nil
+        end
+        local r = chk(char.Name)
+        if not r then
+            for _, obj in ipairs(char:GetChildren()) do
+                r = chk(obj.Name)
+                if r then break end
+            end
+        end
+        State.killerName = r or State.killerName
+    end
+
+    -- Round active check
+    State.roundActive = false
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p == LocalPlayer then continue end
+        local hrp = GetHRP(p)
+        if hrp and InMap(hrp.Position) and not InLobby(hrp.Position) then
+            State.roundActive = true break
+        end
+    end
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 2: TARGET SYSTEM
+-- Maintains persistent target lock
+-- Writes to: State.mainTarget, State.targetPos,
+--            State.targetHP, State.targetMoving,
+--            State.targetDist
+-- ================================================
+-- ================================================
+local TargetSystem = {}
+TargetSystem.switchTimer = 0
+TargetSystem.loopHist    = {}
+TargetSystem.loopCount   = {}
+TargetSystem.loopTimer   = {}
+
+function TargetSystem:Score(p)
+    local hrp   = GetHRP(p)
+    local myHRP = GetMyHRP()
+    if not hrp or not myHRP then return 9999 end
+    local d     = Dist(hrp.Position, myHRP.Position)
+    local ratio = GetMaxHP(p)>0 and (GetHP(p)/GetMaxHP(p)) or 1
+    local los   = LineOfSight(myHRP.Position, hrp.Position) and 0 or 20
+    return (ratio*75) + (d*0.18) + los
+end
+
+function TargetSystem:Update()
+    local survivors = GetSurvivors()
+
+    -- Validate current main target
+    local mainValid = IsValid(State.mainTarget) and GetHRP(State.mainTarget) ~= nil
+    if not mainValid then
+        -- Pick best target
+        local best, bs = nil, 9999
+        for _, p in ipairs(survivors) do
+            local s = self:Score(p)
+            if s < bs then bs=s best=p end
+        end
+        State.mainTarget = best
+        TargetSystem.switchTimer = tick()
+    end
+
+    -- Only switch to better target if current is gone or clearly outscored
+    if State.mainTarget and #survivors > 1 then
+        local now = tick()
+        if (now - TargetSystem.switchTimer) > CONFIG.SWITCH_DELAY then
+            local currentScore = self:Score(State.mainTarget)
+            local best, bs = State.mainTarget, currentScore
+            for _, p in ipairs(survivors) do
+                if p == State.mainTarget then continue end
+                local s = self:Score(p)
+                -- Only switch if significantly better (20 point threshold)
+                if s < (currentScore - 20) then
+                    if s < bs then bs=s best=p end
+                end
+            end
+            if best ~= State.mainTarget then
+                State.mainTarget    = best
+                TargetSystem.switchTimer = now
+            end
+        end
+    end
+
+    -- Update target state
+    if State.mainTarget then
+        local hrp = GetHRP(State.mainTarget)
+        local hum = GetHum(State.mainTarget)
+        local myHRP = GetMyHRP()
+        if hrp then
+            State.targetPos  = hrp.Position
+            State.targetHP   = GetHP(State.mainTarget)
+            State.targetDist = myHRP and Dist(hrp.Position, myHRP.Position) or 9999
+            if hum then
+                local ws = SafeGet(function() return hum.WalkSpeed end) or 16
+                State.targetMoving = ws > 3.5
+            end
+        end
+    else
+        State.targetPos    = nil
+        State.targetDist   = 9999
+        State.targetMoving = false
+    end
+
+    -- Loop detection
+    if State.mainTarget then
+        local p    = State.mainTarget
+        local name = p.Name
+        local hrp  = GetHRP(p)
+        if hrp then
+            if not self.loopHist[name]  then self.loopHist[name]  = {} end
+            if not self.loopTimer[name] then self.loopTimer[name] = tick() end
+            local hist = self.loopHist[name]
+            table.insert(hist, hrp.Position)
+            if #hist > 36 then table.remove(hist,1) end
+            -- Count clusters
+            local clusters, seen = 0, {}
+            for _, pos in ipairs(hist) do
+                local matched = false
+                for _, s in ipairs(seen) do
+                    if Dist(pos,s) < CONFIG.LOOP_CLUSTER then matched=true clusters+=1 break end
+                end
+                if not matched then table.insert(seen,pos) end
+            end
+            self.loopCount[name] = clusters
+            State.loopDetected   = clusters >= CONFIG.LOOP_HITS
+            -- Compute loop center
+            if State.loopDetected then
+                local c = Vector3.new(0,0,0)
+                for _, pos in ipairs(hist) do c=c+pos end
+                State.loopCenter = c/#hist
+            end
+            -- Auto reset loop memory
+            if (tick()-self.loopTimer[name]) > CONFIG.LOOP_RESET_TIME then
+                self.loopHist[name]  = {}
+                self.loopCount[name] = 0
+                self.loopTimer[name] = tick()
+                State.loopDetected   = false
+            end
+        end
+    end
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 3: BRAIN SYSTEM
+-- Runs on fixed 0.8s interval
+-- Decides brainMode ONLY
+-- Writes to: State.brainMode, State.shouldRepath
+-- Does NOT control movement or abilities
+-- ================================================
+-- ================================================
+local BrainSystem = {}
+
+function BrainSystem:Update()
+    local now = tick()
+    if (now - State.lastBrainTick) < CONFIG.BRAIN_INTERVAL then return end
+    State.lastBrainTick = now
+
+    if not State.enabled or not State.isKiller or not State.roundActive then
+        State.brainMode = "IDLE"
+        return
+    end
+
+    if State.isSurvivor then
+        State.brainMode = "IDLE"
+        return
+    end
+
+    local survivors = GetSurvivors()
+
+    -- No survivors: patrol
+    if #survivors == 0 then
+        State.brainMode = "PATROL"
+        return
+    end
+
+    -- JohnDoe trap phase: place traps before engaging
+    if State.killerName == "JohnDoe"
+    and State.trapPhase == "IDLE"
+    and State.trapsPlaced < CONFIG.TRAP_COUNT_TARGET then
+        State.brainMode = "TRAP_PHASE"
+        return
+    end
+
+    -- Loop counter
+    if State.loopDetected then
+        State.brainMode = "LOOP"
+        return
+    end
+
+    -- Default: chase
+    State.brainMode = "CHASE"
+
+    -- Signal repath if target moved significantly
+    if State.mainTarget and State.waypoints then
+        local myHRP = GetMyHRP()
+        if myHRP and State.pathDest then
+            local destMoved = State.targetPos
+                and Dist(State.pathDest, State.targetPos) > CONFIG.PATH_TARGET_MOVED
+            if destMoved then
+                State.shouldRepath = true
+            end
+        end
+    end
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 4: PATHFINDING SYSTEM
+-- Only computes paths when needed
+-- Writes to: State.waypoints, State.waypointIndex,
+--            State.pathDest, State.pathBlocked
+-- Does NOT move the character
+-- ================================================
+-- ================================================
+local PathSystem = {}
+PathSystem.lastCompute   = 0
+PathSystem.lastTargetPos = nil
+PathSystem.stuckStart    = nil
+
+function PathSystem:ShouldRepath()
+    -- Conditions that allow a new path computation
+    local now = tick()
+
+    -- Cooldown not expired
+    if (now - self.lastCompute) < CONFIG.PATH_COOLDOWN then return false end
+
+    -- No existing path
+    if not State.waypoints then return true end
+
+    -- Brain requested repath
+    if State.shouldRepath then return true end
+
+    -- Path is blocked
+    if State.pathBlocked then return true end
+
+    -- Stuck detection
+    local myHRP = GetMyHRP()
+    if myHRP then
+        if not self.stuckStart then
+            self.stuckStart = {pos=myHRP.Position, time=now}
+        else
+            local moved = Dist(myHRP.Position, self.stuckStart.pos)
+            if moved < 1.0 then
+                if (now - self.stuckStart.time) > CONFIG.PATH_STUCK_TIME then
+                    self.stuckStart = nil
+                    return true
+                end
+            else
+                self.stuckStart = {pos=myHRP.Position, time=now}
+            end
+        end
+    end
+
+    return false
+end
+
+function PathSystem:Compute(dest)
+    local myHRP = GetMyHRP()
+    if not myHRP or not dest then return end
+
+    local path = PathfindingService:CreatePath({
+        AgentHeight     = 5,
+        AgentRadius     = 2,
+        AgentCanJump    = true,
+        AgentCanClimb   = true,
+        WaypointSpacing = 3,
+        Costs           = {Water=1000},
+    })
+    local ok = pcall(function() path:ComputeAsync(myHRP.Position, dest) end)
+    if ok and path.Status == Enum.PathStatus.Success then
+        State.waypoints      = path:GetWaypoints()
+        State.waypointIndex  = 1
+        State.pathDest       = dest
+        State.pathBlocked    = false
+        State.shouldRepath   = false
+        self.lastCompute     = tick()
+        self.lastTargetPos   = dest
+        DrawPathViz(State.waypoints)
+    else
+        State.pathBlocked = true
+        State.waypoints   = nil
+        ClearPathViz()
+    end
+end
+
+function PathSystem:Update()
+    if not State.enabled or not State.isKiller then return end
+    if State.brainMode == "IDLE" then return end
+    if State.dodging then return end
+
+    local dest = nil
+    if State.brainMode == "CHASE" or State.brainMode == "LOOP" then
+        dest = State.targetPos
+    elseif State.brainMode == "PATROL" then
+        -- Use last known threat gen or just wander
+        -- Patrol destination is set by patrol logic below
+        dest = PathSystem.patrolDest
+    elseif State.brainMode == "TRAP_PHASE" then
+        dest = PathSystem.trapDest
+    end
+
+    if dest and self:ShouldRepath() then
+        self:Compute(dest)
+    end
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 5: MOVEMENT SYSTEM
+-- Runs every RenderStepped (smoothest possible)
+-- ONLY reads State.waypoints and advances them
+-- NEVER blocks on MoveToFinished
+-- Preserves momentum continuously
+-- ================================================
+-- ================================================
+local MovementSystem = {}
+MovementSystem.lastStepTime = 0
+
+function MovementSystem:Update(dt)
+    if not State.enabled or not State.isKiller then return end
+    if not State.roundActive then return end
+    if State.dodging then return end
+    if State.brainMode == "IDLE" then return end
+
+    local hum   = GetMyHum()
+    local myHRP = GetMyHRP()
+    if not hum or not myHRP then return end
+
+    -- Determine destination based on brain mode
+    local dest = nil
+    if State.brainMode == "CHASE" and State.targetPos then
+        dest = State.targetPos
+    elseif State.brainMode == "LOOP" and State.loopCenter then
+        dest = State.loopCenter
+    elseif State.brainMode == "PATROL" and PathSystem.patrolDest then
+        dest = PathSystem.patrolDest
+    elseif State.brainMode == "TRAP_PHASE" and PathSystem.trapDest then
+        dest = PathSystem.trapDest
+    end
+
+    if not dest then return end
+
+    -- If no waypoints, move directly (smooth fallback)
+    if not State.waypoints or #State.waypoints == 0 then
+        hum:MoveTo(dest)
+        State.isMoving = true
+        return
+    end
+
+    -- Advance past already-reached waypoints
+    local myPos = myHRP.Position
+    while State.waypointIndex <= #State.waypoints do
+        local wp  = State.waypoints[State.waypointIndex]
+        if not wp then break end
+        local d = Dist(myPos, wp.Position)
+        if d <= CONFIG.WAYPOINT_REACH then
+            State.waypointIndex += 1
+        else
+            break
+        end
+    end
+
+    -- All waypoints consumed
+    if State.waypointIndex > #State.waypoints then
+        State.waypoints     = nil
+        State.waypointIndex = 1
+        ClearPathViz()
+        -- Keep moving directly to dest
+        hum:MoveTo(dest)
+        State.isMoving = true
+        return
+    end
+
+    local wp = State.waypoints[State.waypointIndex]
+    if not wp then return end
+
+    if wp.Action == Enum.PathWaypointAction.Jump then
+        hum.Jump = true
+    end
+
+    -- Smooth character facing (Lerp, not snap)
+    local dir = Vector3.new(wp.Position.X, myPos.Y, wp.Position.Z) - myPos
+    if dir.Magnitude > 0.5 then
+        SafeCall(function()
+            myHRP.CFrame = myHRP.CFrame:Lerp(
+                CFrame.lookAt(myPos, myPos + dir),
+                math.min(dt * 18, 1)  -- smooth turn scaled to framerate
+            )
+        end)
+    end
+
+    -- Move toward waypoint continuously (no blocking wait)
+    hum:MoveTo(wp.Position)
+    State.isMoving = true
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 6: STAMINA SYSTEM
+-- Independent stamina simulation + speed management
+-- Writes to: State.stamina, State.exhausted,
+--            State.currentSpeed
+-- Does NOT stop movement
+-- ================================================
+-- ================================================
+local StaminaSystem = {}
+StaminaSystem.lastUpdate = tick()
+StaminaSystem.sprinting  = false
+
+function StaminaSystem:Update(isSprinting)
+    local now = tick()
+    local dt  = now - self.lastUpdate
+    self.lastUpdate = now
+    dt = math.min(dt, 0.2)  -- cap dt to avoid big jumps
+
+    -- Simulate
+    if isSprinting and not State.exhausted then
+        State.stamina = math.max(0, State.stamina - CONFIG.STAMINA_DRAIN * dt)
+    else
+        State.stamina = math.min(CONFIG.STAMINA_MAX, State.stamina + CONFIG.STAMINA_REGEN * dt)
+    end
+
+    -- Try to correct from actual UI value
+    SafeCall(function()
+        local gui = LocalPlayer.PlayerGui
+        local bar = gui:FindFirstChild("StaminaBar", true)
+        if bar and bar:IsA("Frame") then
+            local real = bar.Size.X.Scale * CONFIG.STAMINA_MAX
+            State.stamina = State.stamina + (real - State.stamina) * 0.25
+            return
+        end
+        local sv = LocalPlayer:FindFirstChild("Stamina",true)
+            or LocalPlayer:FindFirstChild("StaminaValue",true)
+        if sv and sv:IsA("NumberValue") then
+            State.stamina = State.stamina + (sv.Value - State.stamina) * 0.25
+        end
+    end)
+
+    -- Exhaustion state
+    if State.stamina <= CONFIG.STAMINA_STOP  then State.exhausted = true  end
+    if State.stamina >= CONFIG.STAMINA_RESUME then State.exhausted = false end
+
+    -- Apply speed to humanoid
+    local hum = GetMyHum()
+    if not hum then return end
+
+    local spd         = GetSpeed()
+    local wantSprint  = isSprinting and not State.exhausted
+
+    local targetSpeed = wantSprint and spd.sprint or spd.walk
+    -- Smoothly lerp walk speed to avoid jarring changes
+    State.currentSpeed = State.currentSpeed + (targetSpeed - State.currentSpeed) * 0.4
+    SafeCall(function() hum.WalkSpeed = State.currentSpeed end)
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 7: COMBAT SYSTEM
+-- Handles M1 attacks only
+-- Fires when in range, does NOT pause movement
+-- Writes to: State.inAttackRange, State.lastM1
+-- ================================================
+-- ================================================
+local CombatSystem = {}
+
+function CombatSystem:Update()
+    if not State.enabled or not State.isKiller then return end
+    if State.brainMode ~= "CHASE" and State.brainMode ~= "LOOP" then return end
+    if not State.mainTarget then return end
+
+    local myHRP  = GetMyHRP()
+    local tHRP   = GetHRP(State.mainTarget)
+    if not myHRP or not tHRP then return end
+
+    local dist = Dist(myHRP.Position, tHRP.Position)
+    local prof = KillerProfiles[State.killerName]
+    if not prof then return end
+
+    State.inAttackRange = dist <= prof.m1range
+
+    -- Fire M1 when in range, respecting cooldown
+    local now = tick()
+    if State.inAttackRange and (now - State.lastM1) >= CONFIG.M1_CD then
+        State.lastM1 = now
+        SafeCall(function()
+            task.delay(Jitter(0.01, 0.05), function()
+                VIM:SendMouseButtonEvent(0,0,0,true,game,0)
+                task.delay(0.08, function()
+                    VIM:SendMouseButtonEvent(0,0,0,false,game,0)
+                end)
+            end)
+        end)
+    end
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 8: ABILITY SYSTEM
+-- Context-aware ability firing
+-- Never interrupts movement
+-- Writes to: State.abilityCooldowns
+-- ================================================
+-- ================================================
+local AbilitySystem = {}
+
+function AbilitySystem:Fire(name)
+    local prof = KillerProfiles[State.killerName]
+    if not prof then return false end
+    for _, ab in ipairs(prof.abilities) do
+        if ab.name == name then
+            local last = State.abilityCooldowns[name] or 0
+            if (tick() - last) < ab.cd then return false end
+            State.abilityCooldowns[name] = tick()
+            SafeCall(function()
+                task.delay(Jitter(0.02, 0.07), function()
+                    VIM:SendKeyEvent(true, ab.key, false, game)
+                    task.delay(0.07, function()
+                        VIM:SendKeyEvent(false, ab.key, false, game)
+                    end)
+                end)
+            end)
+            return true
+        end
+    end
+    return false
+end
+
+function AbilitySystem:Update()
+    if not State.enabled or not State.isKiller then return end
+    if State.brainMode == "IDLE" or State.brainMode == "PATROL" then return end
+    if State.dodging then return end
+
+    local prof = KillerProfiles[State.killerName]
+    if not prof or not prof.decideAbility then return end
+
+    -- Never call decideAbility for JohnDoe's DigitalFootprint here
+    -- That is EXCLUSIVELY managed by TrapSystem
+    local ab = prof.decideAbility(
+        State.targetDist,
+        State.targetHP,
+        State.stamina,
+        State.punishWindow
+    )
+
+    if ab and ab ~= "DigitalFootprint" then
+        self:Fire(ab)
+    end
+
+    -- Loop-specific abilities
+    if State.brainMode == "LOOP" then
+        local resp = prof.loopResp or "CUT"
+        if resp == "BLEED"      then self:Fire("Hemorrhage") end
+        if resp == "ZONE"       then self:Fire("PizzaDelivery") self:Fire("CorruptNature") end
+        if resp == "PROJECTILE" then self:Fire("UnstableEye") self:Fire("MassInfection") end
+        if resp == "VOID"       then self:Fire("VoidRush") end
+        if resp == "DIVE"       then
+            local myHRP = GetMyHRP()
+            local tHRP  = State.mainTarget and GetHRP(State.mainTarget)
+            if myHRP and tHRP and LineOfSight(myHRP.Position, tHRP.Position) then
+                self:Fire("Dive")
+            end
+        end
+        if resp == "TRAP" then
+            -- JohnDoe loop: place footprint at loop center
+            self:Fire("DigitalFootprint")
+            self:Fire("CorruptEnergy")
+        end
+    end
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 9: JOHN DOE TRAP SYSTEM
+-- Strictly manages DigitalFootprint placement
+-- Only active during TRAP_PHASE brain mode
+-- Places traps at predicted survivor positions
+-- before switching to chase
+-- ================================================
+-- ================================================
+local TrapSystem = {}
+TrapSystem.lastTrapTime = 0
+TrapSystem.currentTrap  = 0
+
+function TrapSystem:PredictPosition(target)
+    local hrp = GetHRP(target)
+    local hum = GetHum(target)
+    if not hrp or not hum then return nil end
+    local ws  = SafeGet(function() return hum.WalkSpeed end) or 16
+    local fwd = hrp.CFrame.LookVector
+    -- Predict N seconds ahead along survivor's current movement direction
+    local predicted = hrp.Position + fwd * ws * CONFIG.TRAP_PREDICT_TIME
+    -- Flatten to ground level
+    predicted = Vector3.new(predicted.X, hrp.Position.Y, predicted.Z)
+    return predicted
+end
+
+function TrapSystem:IsTrapSpotValid(pos)
+    -- Check minimum spacing from existing traps
+    for _, tp in ipairs(State.trapPositions) do
+        if Dist(pos, tp) < CONFIG.TRAP_MIN_SPACING then return false end
+    end
+    -- Check it's in the map and not in lobby
+    return InMap(pos) and not InLobby(pos)
+end
+
+function TrapSystem:Update()
+    if not State.enabled then return end
+    if State.killerName ~= "JohnDoe" then return end
+    if State.brainMode ~= "TRAP_PHASE" then return end
+    if not State.mainTarget then return end
+
+    local now  = tick()
+    local myHRP = GetMyHRP()
+    if not myHRP then return end
+
+    -- All traps placed: switch to chase
+if State.placingTrap then
+    return
+end
+
+if State.trapsPlaced >= CONFIG.TRAP_COUNT_TARGET then
+    return
+end
+
+if (tick() - TrapSystem.lastTrapTime) < 3.5 then
+    return
+end
+
+State.placingTrap = true
+
+local trapPos = TrapSystem:GetBestTrapPosition()
+if not trapPos then
+    State.placingTrap = false
+    return
+end
+
+PathSystem.trapDest = trapPos
+
+local success = AbilitySystem:UseDigitalFootprint(trapPos)
+
+if success then
+    State.trapsPlaced += 1
+    TrapSystem.lastTrapTime = tick()
+
+    task.delay(2, function()
+        State.placingTrap = false
+    end)
+else
+    State.placingTrap = false
+end
+        print(
+    "[SB9] Trap placed at "
+    .. tostring(math.floor(trapPos.X))
+    .. ", "
+    .. tostring(math.floor(trapPos.Z))
+    .. " ("
+    .. State.trapsPlaced
+    .. "/"
+    .. CONFIG.TRAP_COUNT_TARGET
+    .. ")"
+)
+    end
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 10: REACTIVE DEFENSE SYSTEM
+-- Detects incoming attacks and dodges
+-- Uses movement-based evasion only
+-- Writes to: State.dodging, State.dodgeDir,
+--            State.punishWindow
+-- ================================================
+-- ================================================
+local DefenseSystem = {}
+DefenseSystem.lastScan = 0
+
+function DefenseSystem:DetectThreat()
+    if (tick() - DefenseSystem.lastScan) < 0.1 then return nil, nil end
+    DefenseSystem.lastScan = tick()
+
+    if (tick() - State.lastDodge) < CONFIG.DODGE_CD then return nil, nil end
+    local myHRP = GetMyHRP()
+    if not myHRP then return nil, nil end
+
+    for _, p in ipairs(GetSurvivors()) do
+        local hrp = GetHRP(p)
+        local hum = GetHum(p)
+        if not hrp or not hum then continue end
+        local d = Dist(hrp.Position, myHRP.Position)
+        if d > CONFIG.DODGE_RANGE then continue end
+        local char = p.Character
+        if not char then continue end
+
+        -- Animation-based detection
+        local anim = char:FindFirstChildOfClass("Animator")
+        if anim then
+            local ok,tracks = pcall(function() return anim:GetPlayingAnimationTracks() end)
+            if ok and tracks then
+                for _, t in ipairs(tracks) do
+                    local n = t.Name:lower()
+                    if n:find("attack") or n:find("stun") or n:find("hit")
+                    or n:find("swing") or n:find("charge") or n:find("cast")
+                    or n:find("smash") or n:find("punch") or n:find("slam")
+                    or n:find("lunge") or n:find("dash")  or n:find("rush")
+                    or n:find("stab")  or n:find("use")   or n:find("throw") then
+                        return p, hrp.Position
+                    end
+                end
+            end
+        end
+        -- Facing + sprint detection
+        local lok,lv = pcall(function() return hrp.CFrame.LookVector end)
+        local tok,tk = pcall(function() return (myHRP.Position-hrp.Position).Unit end)
+        local wok,ws = pcall(function() return hum.WalkSpeed end)
+        if lok and tok and wok and ws > 14 and lv:Dot(tk) > 0.87 then
+            return p, hrp.Position
+        end
+    end
+    return nil, nil
+end
+
+function DefenseSystem:FindSafestDir(attackerPos)
+    local myHRP = GetMyHRP()
+    if not myHRP then return Vector3.new(1,0,0) end
+    local away = (myHRP.Position - attackerPos)
+    away = Vector3.new(away.X, 0, away.Z)
+    if away.Magnitude < 0.1 then away = Vector3.new(1,0,0) end
+    -- Try perpendicular directions too and pick least obstructed
+    local dirs = {
+        away.Unit,
+        Vector3.new(-away.Z, 0, away.X).Unit,
+        Vector3.new(away.Z, 0, -away.X).Unit,
+    }
+    local rp = RaycastParams.new()
+    rp.FilterDescendantsInstances = {GetChar()}
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    local best, bestDist = dirs[1], 0
+    for _, dir in ipairs(dirs) do
+        local result = SafeGet(function()
+            return Workspace:Raycast(myHRP.Position, dir * CONFIG.DODGE_RETREAT, rp)
+        end)
+        local clearDist = result and result.Distance or CONFIG.DODGE_RETREAT
+        if clearDist > bestDist then bestDist=clearDist best=dir end
+    end
+    return best
+end
+
+function DefenseSystem:Update()
+    if not State.enabled or not State.isKiller then return end
+    if State.dodging then return end
+
+    local _, aPos = self:DetectThreat()
+    if not aPos then return end
+
+    -- Threat detected: initiate dodge
+    State.dodging   = true
+    State.lastDodge = tick()
+    State.threatPos = aPos
+
+    local myHRP = GetMyHRP()
+    local hum   = GetMyHum()
+    if not myHRP or not hum then State.dodging=false return end
+
+    local safeDir  = self:FindSafestDir(aPos)
+    local retreatTo = myHRP.Position + safeDir * CONFIG.DODGE_RETREAT
+
+    -- Async dodge: does NOT block the main loop
+    task.spawn(function()
+        SafeCall(function()
+            -- Move away from threat
+            local wps = nil
+            local ok,path = pcall(function()
+                local p = PathfindingService:CreatePath({
+                    AgentHeight=5, AgentRadius=2,
+                    AgentCanJump=true, AgentCanClimb=true,
+                    WaypointSpacing=3,
+                })
+                p:ComputeAsync(myHRP.Position, retreatTo)
+                return p
+            end)
+            if ok and path and path.Status == Enum.PathStatus.Success then
+                wps = path:GetWaypoints()
+            end
+            if wps then
+                for _, wp in ipairs(wps) do
+                    if not State.enabled then break end
+                    hum:MoveTo(wp.Position)
+                    hum.MoveToFinished:Wait(0.5)
+                end
+            else
+                hum:MoveTo(retreatTo)
+                task.wait(0.2)
+            end
+        end)
+        -- Open punish window
+        State.punishWindow = true
+        State.punishTimer  = tick()
+        State.dodging      = false
+        -- Reset path so movement system re-acquires target immediately
+        State.waypoints   = nil
+        State.shouldRepath = true
+    end)
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 11: PUNISH SYSTEM
+-- Timing-based punish after survivor attack misses
+-- Does NOT guarantee hits
+-- Writes to: State.punishWindow
+-- ================================================
+-- ================================================
+local PunishSystem = {}
+
+function PunishSystem:Update()
+    if not State.enabled or not State.isKiller then return end
+    if not State.punishWindow then return end
+
+    local now = tick()
+    -- Close punish window after timer expires
+    if (now - State.punishTimer) > CONFIG.PUNISH_WINDOW then
+        State.punishWindow = false
+        return
+    end
+
+    -- During punish window: use punish ability if available
+    local prof = KillerProfiles[State.killerName]
+    if not prof or not prof.punish then return end
+
+    -- Only punish if we're close enough
+    if State.targetDist < 12 then
+        AbilitySystem:Fire(prof.punish)
+    end
+end
+
+-- ================================================
+-- ================================================
+-- SYSTEM 12: PATROL SYSTEM
+-- Only active during PATROL brain mode
+-- Sets PathSystem.patrolDest
+-- ================================================
+-- ================================================
+local PatrolSystem = {}
+PatrolSystem.genList    = {}
+PatrolSystem.genThreat  = {}
+PatrolSystem.lastScan   = 0
+PatrolSystem.patrolIdx  = 1
+
+function PatrolSystem:ScanGens()
+    local now = tick()
+    if (now - self.lastScan) < 5 then return end
+    self.lastScan = now
+    local found = {}
+    SafeCall(function()
+        for _, obj in ipairs(Workspace:GetDescendants()) do
+            if obj:IsA("Model") then
+                local n = obj.Name:lower()
+                if n:find("generator") or n:find("gen") then
+                    local ok,cf = pcall(function() return obj:GetModelCFrame() end)
+                    if ok and InMap(cf.Position) and not InLobby(cf.Position) then
+                        table.insert(found, {pos=cf.Position, model=obj})
+                    end
+                end
+            end
+        end
+    end)
+    self.genList = found
+end
+
+function PatrolSystem:UpdateThreat()
+    for _, g in ipairs(self.genList) do
+        for _, p in ipairs(GetSurvivors()) do
+            local hrp = GetHRP(p)
+            if hrp and Dist(hrp.Position, g.pos) < 10 then
+                self.genThreat[tostring(g.pos)] = tick()
+            end
+        end
+    end
+end
+
+function PatrolSystem:Update()
+    if State.brainMode ~= "PATROL" then return end
+    self:ScanGens()
+    self:UpdateThreat()
+    if #self.genList == 0 then return end
+
+    -- Sort by most recently threatened
+    local sorted = {}
+    for _, g in ipairs(self.genList) do
+        table.insert(sorted, {pos=g.pos, threat=self.genThreat[tostring(g.pos)] or 0})
+    end
+    table.sort(sorted, function(a,b) return a.threat > b.threat end)
+
+    local myHRP = GetMyHRP()
+    if not myHRP then return end
+
+    -- Pick the most threatened gen that we aren't already at
+    for _, g in ipairs(sorted) do
+        if Dist(myHRP.Position, g.pos) > 8 then
+            PathSystem.patrolDest = g.pos
+            return
+        end
+    end
+end
+
+-- ================================================
+-- GUI LABEL REFERENCES
+-- ================================================
+local StatusLbl, KillerLbl, ModeLbl, TargetLbl, FPSLbl, RoleLbl, ScanLbl
+
+-- ================================================
+-- GUI UPDATE (reads State, never writes to systems)
+-- ================================================
+local function UpdateGUI()
+    if not StatusLbl then return end
+    SafeCall(function()
+        if not State.enabled then
+            StatusLbl.Text      = "Status: AI Disabled"
+            StatusLbl.TextColor3 = Color3.fromRGB(180,180,180)
+            return
+        end
+        if State.isSurvivor and not State.forceKiller then
+            StatusLbl.Text      = "Status: Survivor - standby"
+            StatusLbl.TextColor3 = Color3.fromRGB(255,80,80)
+        elseif not State.isKiller then
+            StatusLbl.Text      = "Status: Waiting for Killer turn..."
+            StatusLbl.TextColor3 = Color3.fromRGB(255,200,50)
+        elseif not State.roundActive then
+            StatusLbl.Text      = "Status: Waiting for round..."
+            StatusLbl.TextColor3 = Color3.fromRGB(200,200,50)
+        elseif State.dodging then
+            StatusLbl.Text      = "Status: Dodging!"
+            StatusLbl.TextColor3 = Color3.fromRGB(255,60,60)
+        elseif State.brainMode == "TRAP_PHASE" then
+            StatusLbl.Text      = "Status: Placing traps ("..State.trapsPlaced.."/"..CONFIG.TRAP_COUNT_TARGET..")"
+            StatusLbl.TextColor3 = Color3.fromRGB(255,200,50)
+        elseif State.brainMode == "LOOP" then
+            StatusLbl.Text      = "Status: Countering loop!"
+            StatusLbl.TextColor3 = Color3.fromRGB(255,165,0)
+        elseif State.brainMode == "CHASE" then
+            StatusLbl.Text      = "Status: Chasing"
+            StatusLbl.TextColor3 = Color3.fromRGB(100,255,100)
+        elseif State.brainMode == "PATROL" then
+            StatusLbl.Text      = "Status: Patrolling gens..."
+            StatusLbl.TextColor3 = Color3.fromRGB(100,180,255)
+        else
+            StatusLbl.Text      = "Status: IDLE"
+            StatusLbl.TextColor3 = Color3.fromRGB(180,180,180)
+        end
+
+        if KillerLbl then KillerLbl.Text = "Killer: " .. State.killerName end
+        if RoleLbl   then RoleLbl.Text   = "Role: "   .. (State.isKiller and "Killer" or (State.isSurvivor and "Survivor" or "Unknown")) end
+        if ModeLbl   then ModeLbl.Text   = "Mode: "   .. State.brainMode end
+        if TargetLbl then
+            TargetLbl.Text = "Target: " .. (State.mainTarget and State.mainTarget.Name or "None")
+                .. (State.mainTarget and string.format(" [%.0f]", State.targetDist) or "")
+        end
+    end)
+end
+
+-- ================================================
+-- GUI SETUP
+-- ================================================
+local FW=IsMobile and 0.58 or 0.22
+local FH=IsMobile and 0.90 or 0.90
+local FX=IsMobile and 0.02 or 0.39
+local FY=IsMobile and 0.05 or 0.05
+
+local ScreenGui=Instance.new("ScreenGui")
+ScreenGui.Name="SpectresBlade" ScreenGui.ResetOnSpawn=false
+ScreenGui.IgnoreGuiInset=true ScreenGui.Parent=CoreGui
+
+local MainFrame=Instance.new("Frame")
+MainFrame.Size=UDim2.new(FW,0,FH,0)
+MainFrame.Position=UDim2.new(FX,0,FY,0)
+MainFrame.BackgroundColor3=Color3.fromRGB(16,16,24)
+MainFrame.BorderSizePixel=0 MainFrame.Active=true
+MainFrame.Draggable=true MainFrame.Parent=ScreenGui
+
+local function AC(p,r)
+    local c=Instance.new("UICorner") c.CornerRadius=UDim.new(r or 0.05,0) c.Parent=p
+end
+local function AS(p,col,th)
+    local s=Instance.new("UIStroke")
+    s.Color=col or Color3.fromRGB(160,0,220) s.Thickness=th or 2 s.Parent=p
+end
+AC(MainFrame,0.03) AS(MainFrame,Color3.fromRGB(160,0,220),2)
+
+local function MkL(parent,text,sx,py,ts,col,font)
+    local l=Instance.new("TextLabel")
+    l.Size=UDim2.new(sx or 0.96,0,0.042,0)
+    l.Position=UDim2.new(0.02,0,py,0)
+    l.Text=text l.TextSize=IsMobile and (ts+3) or ts
+    l.TextColor3=col or Color3.fromRGB(230,230,230)
+    l.BackgroundTransparency=1 l.Font=font or Enum.Font.Gotham
+    l.TextXAlignment=Enum.TextXAlignment.Left
+    l.TextScaled=false l.Parent=parent
+    return l
+end
+local function MkD(parent,py)
+    local d=Instance.new("Frame")
+    d.Size=UDim2.new(0.9,0,0.003,0) d.Position=UDim2.new(0.05,0,py,0)
+    d.BackgroundColor3=Color3.fromRGB(100,0,160)
+    d.BorderSizePixel=0 d.Parent=parent
+end
+
+local HideBtn=Instance.new("TextButton")
+HideBtn.Size=UDim2.new(0.16,0,0.048,0)
+HideBtn.Position=UDim2.new(0.82,0,0.003,0)
+HideBtn.Text="HIDE" HideBtn.TextSize=IsMobile and 15 or 11
+HideBtn.TextColor3=Color3.fromRGB(255,255,255)
+HideBtn.BackgroundColor3=Color3.fromRGB(100,0,150)
+HideBtn.Font=Enum.Font.GothamBold
+HideBtn.BorderSizePixel=0 HideBtn.Parent=MainFrame
+AC(HideBtn,0.25)
+
+MkL(MainFrame,"SPECTRES BLADE",0.80,0.003,16,Color3.fromRGB(190,80,255),Enum.Font.GothamBold)
+MkL(MainFrame,"Forsaken AI v9.0 | Modular",0.96,0.055,10,Color3.fromRGB(130,130,150))
+MkD(MainFrame,0.105)
+
+StatusLbl=MkL(MainFrame,"Status: AI Disabled",  0.96,0.115,11,Color3.fromRGB(180,180,180))
+KillerLbl=MkL(MainFrame,"Killer: None",          0.96,0.158,11,Color3.fromRGB(255,100,100))
+RoleLbl  =MkL(MainFrame,"Role: unknown",          0.96,0.200,11,Color3.fromRGB(180,180,100))
+ModeLbl  =MkL(MainFrame,"Mode: IDLE",             0.96,0.242,11,Color3.fromRGB(100,200,255))
+TargetLbl=MkL(MainFrame,"Target: None",           0.96,0.284,11,Color3.fromRGB(200,200,100))
+ScanLbl  =MkL(MainFrame,"Scan: Not run",          0.96,0.326,10,Color3.fromRGB(150,255,150))
+FPSLbl   =MkL(MainFrame,"FPS: 0 | Stam: 110",    0.96,0.368,10,Color3.fromRGB(150,150,150))
+MkD(MainFrame,0.415)
+
+local BtnCon=Instance.new("Frame")
+BtnCon.Size=UDim2.new(0.90,0,0.56,0)
+BtnCon.Position=UDim2.new(0.05,0,0.425,0)
+BtnCon.BackgroundTransparency=1
+BtnCon.ClipsDescendants=true BtnCon.Parent=MainFrame
+
+local UIL=Instance.new("UIListLayout")
+UIL.FillDirection=Enum.FillDirection.Vertical
+UIL.Padding=UDim.new(0.014,0) UIL.Parent=BtnCon
+
+local function MkNav(text,posX)
+    local b=Instance.new("TextButton")
+    b.Size=UDim2.new(0.48,0,0.044,0)
+    b.Position=UDim2.new(posX,0,0.958,0)
+    b.Text=text b.BackgroundColor3=Color3.fromRGB(50,50,70)
+    b.TextColor3=Color3.fromRGB(255,255,255)
+    b.Font=Enum.Font.GothamBold
+    b.TextSize=IsMobile and 16 or 12
+    b.BorderSizePixel=0 b.Parent=MainFrame
+    AC(b,0.3) return b
+end
+local PageLeft =MkNav("PREV",0.01)
+local PageRight=MkNav("NEXT",0.51)
+
+-- Reappear button
+local ReGui=Instance.new("ScreenGui")
+ReGui.Name="SB_Reappear" ReGui.ResetOnSpawn=false
+ReGui.IgnoreGuiInset=true ReGui.Parent=CoreGui
+
+local ReBtn=Instance.new("TextButton")
+ReBtn.Size=UDim2.new(0,IsMobile and 115 or 88,0,IsMobile and 48 or 36)
+ReBtn.Position=UDim2.new(0,5,0.48,0) ReBtn.Text="SHOW"
+ReBtn.TextSize=IsMobile and 18 or 14
+ReBtn.TextColor3=Color3.fromRGB(255,255,255)
+ReBtn.BackgroundColor3=Color3.fromRGB(120,0,180)
+ReBtn.Font=Enum.Font.GothamBold ReBtn.BorderSizePixel=0
+ReBtn.Visible=false ReBtn.Parent=ReGui
+AC(ReBtn,0.2) AS(ReBtn,Color3.fromRGB(220,100,255),2.5)
+
+task.spawn(function()
+    while true do
+        if ReBtn.Visible then
+            TweenService:Create(ReBtn,TweenInfo.new(0.55,Enum.EasingStyle.Sine),
+                {BackgroundColor3=Color3.fromRGB(200,0,255)}):Play()
+            task.wait(0.55)
+            TweenService:Create(ReBtn,TweenInfo.new(0.55,Enum.EasingStyle.Sine),
+                {BackgroundColor3=Color3.fromRGB(70,0,130)}):Play()
+            task.wait(0.55)
+        else task.wait(0.4) end
+    end
+end)
+
+local function HideGUI() MainFrame.Visible=false ReBtn.Visible=true end
+local function ShowGUI() MainFrame.Visible=true  ReBtn.Visible=false end
+HideBtn.MouseButton1Click:Connect(HideGUI)
+ReBtn.MouseButton1Click:Connect(ShowGUI)
+
+-- ================================================
+-- BUTTONS
+-- ================================================
+local buttons = {
+    {
+        name = "Killer AI",
+        type = "toggle",
+        on  = function()
+            State.enabled = true
+            -- Reset trap state for JohnDoe each activation
+            State.trapsPlaced   = 0
+            State.trapPositions = {}
+            placingTrap      = false,
+            State.trapPhase     = "IDLE"
+        end,
+        off = function()
+            State.enabled      = false
+            State.brainMode    = "IDLE"
+            State.mainTarget   = nil
+            State.targetPos    = nil
+            State.dodging      = false
+            State.waypoints    = nil
+            State.shouldRepath = false
+            ClearPathViz()
+            local h = GetMyHum()
+            if h then SafeCall(function() h.WalkSpeed = 16 end) end
+        end,
+    },
+    {
+        name = "Force Killer Mode",
+        type = "toggle",
+        on  = function()
+            State.forceKiller = true
+            if ScanLbl then ScanLbl.Text="Scan: FORCE ON" ScanLbl.TextColor3=Color3.fromRGB(255,200,50) end
+        end,
+        off = function()
+            State.forceKiller = false
+            if ScanLbl then ScanLbl.Text="Scan: Force off" ScanLbl.TextColor3=Color3.fromRGB(150,255,150) end
+        end,
+    },
+    {
+        name = "Scan Role Data",
+        type = "button",
+        callback = function()
+            if ScanLbl then ScanLbl.Text="Scan: Running..." ScanLbl.TextColor3=Color3.fromRGB(255,200,50) end
+            task.spawn(function()
+                RoleSystem:Scan()
+                if ScanLbl then
+                    if State.scanDone then
+                        ScanLbl.Text      = "Scan: Found - "..(State.scanField or "?")
+                        ScanLbl.TextColor3 = Color3.fromRGB(100,255,100)
+                    else
+                        ScanLbl.Text      = "Scan: Not found - use Force Mode"
+                        ScanLbl.TextColor3 = Color3.fromRGB(255,100,100)
+                    end
+                end
+            end)
+        end,
+    },
+    {
+        name = "Reset Targets",
+        type = "button",
+        callback = function()
+            State.mainTarget    = nil
+            State.targetPos     = nil
+            State.waypoints     = nil
+            State.loopDetected  = false
+            State.trapsPlaced   = 0
+            State.trapPositions = {}
+            State.placingTrap = false,
+            State.trapPhase     = "IDLE"
+            TargetSystem.loopHist   = {}
+            TargetSystem.loopCount  = {}
+            TargetSystem.loopTimer  = {}
+            ClearPathViz()
+            if TargetLbl then TargetLbl.Text="Target: None" end
+        end,
+    },
+    {
+        name = "Reset Cooldowns",
+        type = "button",
+        callback = function() State.abilityCooldowns = {} end,
+    },
+    {
+        name = "Clear Path Lines",
+        type = "button",
+        callback = function() ClearPathViz() end,
+    },
+    {
+        name = "Debug Info",
+        type = "button",
+        callback = function()
+            print("=== SB v9.0 DEBUG ===")
+            print("enabled:       "..tostring(State.enabled))
+            print("forceKiller:   "..tostring(State.forceKiller))
+            print("isKiller:      "..tostring(State.isKiller))
+            print("isSurvivor:    "..tostring(State.isSurvivor))
+            print("roundActive:   "..tostring(State.roundActive))
+            print("killerName:    "..tostring(State.killerName))
+            print("brainMode:     "..State.brainMode)
+            print("target:        "..tostring(State.mainTarget and State.mainTarget.Name or "None"))
+            print("targetDist:    "..tostring(math.floor(State.targetDist)))
+            print("stamina:       "..tostring(math.floor(State.stamina)))
+            print("exhausted:     "..tostring(State.exhausted))
+            print("dodging:       "..tostring(State.dodging))
+            print("loopDetected:  "..tostring(State.loopDetected))
+            print("trapPhase:     "..tostring(State.trapPhase))
+            print("trapsPlaced:   "..tostring(State.trapsPlaced))
+            print("survivors:     "..tostring(#GetSurvivors()))
+            print("scanDone:      "..tostring(State.scanDone))
+            print("scanField:     "..tostring(State.scanField))
+            print("=====================")
+        end,
+    },
+}
+
+-- ================================================
+-- PAGE RENDERER
+-- ================================================
+local curPage=1
+local perPage=4
+
+local function MkBtn(item)
+    local btn=Instance.new("TextButton")
+    btn.Size=UDim2.new(1,0,0.12,0) btn.Text=item.name
+    btn.BackgroundColor3=Color3.fromRGB(40,40,60)
+    btn.TextColor3=Color3.fromRGB(230,230,230)
+    btn.Font=Enum.Font.GothamBold
+    btn.TextSize=IsMobile and 16 or 12
+    btn.BorderSizePixel=0 btn.AutoButtonColor=false
+    btn.Parent=BtnCon
+    AC(btn,0.15) AS(btn,Color3.fromRGB(100,0,160),1.5)
+
+    if item.type=="button" then
+        btn.MouseButton1Click:Connect(function()
+            TweenService:Create(btn,TweenInfo.new(0.1),
+                {BackgroundColor3=Color3.fromRGB(80,0,130)}):Play()
+            task.delay(0.2,function()
+                TweenService:Create(btn,TweenInfo.new(0.1),
+                    {BackgroundColor3=Color3.fromRGB(40,40,60)}):Play()
+            end)
+            SafeCall(item.callback)
+        end)
+    elseif item.type=="toggle" then
+        local tog=false
+        btn.MouseButton1Click:Connect(function()
+            tog=not tog
+            if tog then
+                TweenService:Create(btn,TweenInfo.new(0.15),
+                    {BackgroundColor3=Color3.fromRGB(25,115,55)}):Play()
+                btn.Text=item.name.."  [ON]"
+                SafeCall(item.on)
+            else
+                TweenService:Create(btn,TweenInfo.new(0.15),
+                    {BackgroundColor3=Color3.fromRGB(40,40,60)}):Play()
+                btn.Text=item.name
+                SafeCall(item.off)
+            end
+        end)
+    end
+    return btn
+end
+
+local function RenderPage(page)
+    for _, child in ipairs(BtnCon:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+    local s=(page-1)*perPage+1
+    local e=math.min(page*perPage,#buttons)
+    for i=s,e do MkBtn(buttons[i]) end
+end
+
+PageLeft.MouseButton1Click:Connect(function()
+    if curPage>1 then curPage-=1 RenderPage(curPage) end
+end)
+PageRight.MouseButton1Click:Connect(function()
+    if curPage<math.ceil(#buttons/perPage) then curPage+=1 RenderPage(curPage) end
+end)
+RenderPage(curPage)
+
+-- ================================================
+-- FPS + STAMINA DISPLAY
+-- ================================================
+RunService.RenderStepped:Connect(function(dt)
+    if dt > 0 and FPSLbl then
+        SafeCall(function()
+            FPSLbl.Text = string.format("FPS: %d | Stam: %d | %s",
+                math.floor(1/dt),
+                math.floor(State.stamina),
+                State.exhausted and "REGEN" or "OK")
+        end)
+    end
+end)
+
+-- ================================================
+-- SYSTEM RUNNERS
+-- Each system runs on its own schedule
+-- No system blocks another
+-- ================================================
+
+-- Movement: runs every RenderStepped (smoothest)
+RunService.RenderStepped:Connect(function(dt)
+    if not State.enabled then return end
+    SafeCall(function() MovementSystem:Update(dt) end)
+end)
+
+-- Fast systems: Heartbeat (~60hz)
+RunService.Heartbeat:Connect(function(dt)
+    if not State.enabled then return end
+    SafeCall(function()
+        -- Stamina: determines sprint/walk, runs every frame
+        local wantSprint = State.brainMode == "CHASE"
+            and State.targetDist > (KillerProfiles[State.killerName] and KillerProfiles[State.killerName].m1range * 1.3 or 10)
+            and not State.dodging
+        StaminaSystem:Update(wantSprint)
+
+        -- Combat: M1 attacks
+        CombatSystem:Update()
+
+        -- Defense: dodge detection
+        DefenseSystem:Update()
+
+        -- Punish window management
+        PunishSystem:Update()
+
+        -- Pathfinding: rate-limited internally
+        PathSystem:Update()
+
+        -- Patrol destination
+        PatrolSystem:Update()
+
+        -- JohnDoe trap placement
+        TrapSystem:Update()
+    end)
+end)
+
+-- Slow systems: fixed interval
+local slowTimer = 0
+RunService.Heartbeat:Connect(function(dt)
+    slowTimer += dt
+    if slowTimer < 0.15 then return end
+    slowTimer = 0
+
+    SafeCall(function()
+        -- Role detection
+        RoleSystem:Update()
+
+        -- Target system
+        if State.enabled and State.isKiller and State.roundActive then
+            TargetSystem:Update()
+        end
+
+        -- Brain: 0.8s interval, internally gated
+        BrainSystem:Update()
+
+        -- Ability system
+        if State.enabled and State.isKiller then
+            AbilitySystem:Update()
+        end
+
+        -- GUI
+        UpdateGUI()
+    end)
+end)
+
+-- ================================================
+-- STARTUP
+-- ================================================
+task.spawn(function()
+    if not LocalPlayer.Character then LocalPlayer.CharacterAdded:Wait() end
+    task.wait(2)
+    print("[SB v9.0] Modular Architecture Loaded | Mobile: "..tostring(IsMobile))
+    print("[SB v9.0] 12 independent systems active.")
+    print("[SB v9.0] HOW TO USE:")
+    print("  1. Enter a round as Killer")
+    print("  2. Press 'Scan Role Data'")
+    print("  3. If Found: toggle 'Killer AI' ON")
+    print("  4. If Not Found: toggle 'Force Killer Mode' ON first, then 'Killer AI' ON")
+    print("  For JohnDoe: AI places "..CONFIG.TRAP_COUNT_TARGET.." traps before chasing.")
+end)
